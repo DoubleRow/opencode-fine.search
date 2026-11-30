@@ -3,7 +3,7 @@
 把 OpenCode 本地会话库变成**可检索的资产**：正文、工具输出、思考过程都能搜；
 不切页面，在当前会话里就能看另一个会话的全文。
 
-当前版本 **1.1.2**（2026-11-26）· 变更见 [CHANGELOG](./CHANGELOG.md) · [Releases](https://github.com/DoubleRow/opencode-fine.search/releases)
+当前版本 **1.2.0**（2026-11-30）· 变更见 [CHANGELOG](./CHANGELOG.md) · [Releases](https://github.com/DoubleRow/opencode-fine.search/releases)
 
 [![更好的opencode搜索演示封面](docs/media/opencode-search-cover.png)](https://www.bilibili.com/video/BV1pd4t6XErW/)
 
@@ -33,7 +33,7 @@
 | **GUI（Desktop）** | 非模态搜索浮层 + 右侧详情栏 | 桌面端日常使用，主界面不中断 |
 | **TUI（终端）** | 占满主内容区的两栏路由页 | 纯终端环境，键盘流操作 |
 
-> 现状：GUI（P1）与 TUI（P2）均已落地，自动化门禁 104 项测试全绿。
+> 现状：GUI（P1）与 TUI（P2）均已落地，自动化门禁 110 项测试全绿。
 > 语义检索（向量 lane）**尚未实现**，当前只有精确 / 模糊检索；视频片尾也做了标注。
 
 ## 特性
@@ -178,7 +178,9 @@ Desktop 改完源码后会自动重载；也可在 **Settings > Extensions > Plu
 - 快照 diff、模型元数据
 
 旁路索引：`~/.local/share/opencode-oc-search/index.db`（权限 600，可删除重建）。
-按消息指纹增量同步，不写源库。
+按消息指纹增量同步，不写源库。插件在场时由宿主事件驱动（`session.execution.succeeded` /
+`session.idle` / 会话增删，去抖 2 s）随时补增量，搜索时只做源库指纹校验；CLI 无事件源，
+仍按 10 s 间隔在查询前自动补同步。
 
 ### 检索分层
 
@@ -261,7 +263,7 @@ docs/                  方案、交接与实现记录
 ```bash
 pnpm lint         # oxlint（0 告警基线）
 pnpm typecheck    # tsc --noEmit（覆盖 plugin 的 ts/tsx）
-pnpm test         # node --test，104 项
+pnpm test         # node --test，110 项
 pnpm build:gui    # 构建 GUI 插件（CJS）
 pnpm dev:gui      # 监听重建
 ```

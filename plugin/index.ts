@@ -331,10 +331,47 @@ function isNotReady(error: unknown): boolean {
   return error instanceof SidecarError && error.code === "not_ready";
 }
 
+const SYNC_DEBOUNCE_MS = 2000;
+
+/** 一轮回复结束、空闲或会话增删后触发增量同步的事件集合。 */
+const SYNC_EVENTS = new Set([
+  "session.execution.succeeded",
+  "session.idle",
+  "session.created",
+  "session.deleted",
+]);
+
 export default Plugin.define({
   id: "opencode-fine.search",
   async setup(ctx) {
     const sidecar = new Sidecar();
+
+    // 事件驱动增量同步：被动「搜索时补抓」换成「空闲摊平」。
+    // 去抖合并一轮问答的多个事件；重复调用由 worker 的 L0 源库指纹门吸收（约 1 ms）。
+    const syncAbort = new AbortController();
+    let syncTimer: ReturnType<typeof setTimeout> | undefined;
+    const requestSync = () => {
+      if (syncTimer) clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => {
+        syncTimer = undefined;
+        void sidecar.call<unknown>("sync", {}).catch((error: unknown) => {
+          // 同步失败不影响检索：保留旧索引，下次事件或搜索时会再试。
+          console.error(`[opencode-fine.search] 事件同步失败: ${messageOf(error)}`);
+        });
+      }, SYNC_DEBOUNCE_MS);
+      syncTimer.unref?.();
+    };
+    void (async () => {
+      try {
+        for await (const event of ctx.event.subscribe({ signal: syncAbort.signal })) {
+          if (SYNC_EVENTS.has(event.type)) requestSync();
+        }
+      } catch (error) {
+        if (!syncAbort.signal.aborted) {
+          console.error(`[opencode-fine.search] 事件订阅中断: ${messageOf(error)}`);
+        }
+      }
+    })();
 
     const registration = await ctx.rpc.register(SearchRpc, {
       search: async (input, context) => {
@@ -443,6 +480,8 @@ export default Plugin.define({
     });
 
     return async () => {
+      syncAbort.abort();
+      if (syncTimer) clearTimeout(syncTimer);
       sidecar.dispose();
       await registration.dispose();
     };

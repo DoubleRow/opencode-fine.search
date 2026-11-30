@@ -134,7 +134,13 @@ function sourcePartRowCount() {
 }
 
 /** 当前索引状态，不创建文件。 */
-export function status() {
+/**
+ * 当前索引状态，不创建文件。
+ *
+ * @param {{ withPartRows?: boolean }} [options] 内部刷新检查可跳过源库 part 计数（省一次源库打开）。
+ */
+export function status(options = {}) {
+  const withPartRows = options.withPartRows !== false;
   let source;
   try {
     source = sourceInfo();
@@ -159,7 +165,7 @@ export function status() {
     const state = indexStatus(db, {
       dbPath: INDEX_PATH,
       sourceDb: source.path,
-      partRows: sourcePartRowCount(),
+      partRows: withPartRows ? sourcePartRowCount() : 0,
     });
     db.close();
     return state;
@@ -272,6 +278,34 @@ function sourceSignature(path = SOURCE_DB) {
  * `idMap` 存在时沿用旧片段 id。返回抽取结果（含路径与 gap 标记），
  * 供同步层做可观测统计。
  */
+/** 空洞样本上限：meta 里最多存这么多条，够定位即可。 */
+const GAP_SAMPLE_LIMIT = 50;
+
+/** part 已知类型；出现其他类型即视为存储格式变化。 */
+const KNOWN_PART_TYPES = new Set(["text", "reasoning", "tool"]);
+
+/**
+ * gap 分类：
+ * - `empty-assistant`：无 part、无正文（设计内空洞）；
+ * - `empty-parts`：part 行都是已知类型但文本为空（模型合法空输出）；
+ * - `unknown-part`：出现未知 part 类型——真正的格式变化哨兵。
+ */
+function gapInfo(row, result, partRows) {
+  let reason = "empty-assistant";
+  if (result.path === "part") {
+    const rows = Array.isArray(partRows) ? partRows : [];
+    const unknown = rows.some((part) => !KNOWN_PART_TYPES.has(String(part.type)));
+    reason = unknown ? "unknown-part" : "empty-parts";
+  }
+  return {
+    id: String(row.id),
+    sessionId: String(row.session_id),
+    type: String(row.type),
+    ts: Number(row.time_created) || 0,
+    reason,
+  };
+}
+
 function writeMessageRow(db, row, idMap, partRows) {
   const segmentsResult = extractSegmentsDual({
     messageRow: {
@@ -299,7 +333,7 @@ function writeMessageRow(db, row, idMap, partRows) {
       seq: Number(row.seq) || 0,
     },
     segments,
-    ids ? { ids } : undefined,
+    { ...(ids ? { ids } : {}), gap },
   );
   return { segments: segments.length, gap, path };
 }
@@ -523,7 +557,7 @@ export function sync() {
     let done = 0;
     let partPathCount = 0;
     let inlinePathCount = 0;
-    const gapIds = [];
+    const gapSamples = [];
     for (let offset = 0; offset < changedMessages.length; offset += BATCH_SIZE) {
       const batch = changedMessages.slice(offset, offset + BATCH_SIZE);
       const partRows = readPartRows(source, batch.map((row) => String(row.id)));
@@ -535,7 +569,7 @@ export function sync() {
           const result = writeMessageRow(db, full, undefined, partRows);
           if (result.path === "part") partPathCount += 1;
           else if (result.path === "inline") inlinePathCount += 1;
-          if (result.gap) gapIds.push(String(row.id));
+          if (result.gap) gapSamples.push(gapInfo(row, result, partRows?.get(String(row.id))));
           done += 1;
         }
         db.exec("COMMIT");
@@ -554,7 +588,8 @@ export function sync() {
     setMeta(db, "source_sig", sig);
     setMeta(db, "last_sync_ms", elapsedMs);
     setMeta(db, "last_sync_skipped", "0");
-    setMeta(db, "last_gap_count", String(gapIds.length));
+    setMeta(db, "last_gap_count", String(gapSamples.length));
+    setMeta(db, "last_gap_samples", JSON.stringify(gapSamples.slice(0, GAP_SAMPLE_LIMIT)));
     setMeta(db, "last_error", "");
     sigCache = { sig };
     countsCache = indexCounts(db);
@@ -571,8 +606,8 @@ export function sync() {
       written: done,
       partPath: partPathCount,
       inlinePath: inlinePathCount,
-      gaps: gapIds.length,
-      gapSamples: gapIds.slice(0, 10),
+      gaps: gapSamples.length,
+      gapSamples,
       elapsedMs,
     });
   } catch (error) {
@@ -606,7 +641,7 @@ function rebuildIndex(source, sourceState, sig, startedAt, detail) {
   let written = 0;
   let partPathCount = 0;
   let inlinePathCount = 0;
-  const gapIds = [];
+  const gapSamples = [];
 
   try {
     fresh = openIndex(tempPath);
@@ -615,11 +650,33 @@ function rebuildIndex(source, sourceState, sig, startedAt, detail) {
     fresh.exec("PRAGMA journal_mode = OFF;");
     fresh.exec("PRAGMA synchronous = OFF;");
 
+    // 新片段的自增 id 必须先越过旧 id 上界：增量落库按「变更顺序」分配的旧 id
+    // 与重建的会话顺序不一致，否则自增 id 会先占用旧 id，插入时撞 UNIQUE。
+    const maxOldSegmentId = oldSegmentIds.size
+      ? Math.max(...oldSegmentIds.values())
+      : 0;
+    if (maxOldSegmentId > 0) {
+      const advanced = fresh
+        .prepare("UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = 'segment'")
+        .run(maxOldSegmentId);
+      if (Number(advanced.changes) === 0) {
+        fresh
+          .prepare("INSERT INTO sqlite_sequence(name, seq) VALUES ('segment', ?)")
+          .run(maxOldSegmentId);
+      }
+    }
+
     fresh.exec("BEGIN");
     try {
       for (const session of sourceSessions) {
         const id = String(session.id);
-        const agg = aggregates.get(id) ?? { msg_count: 0, seq_max: 0, last_msg_updated: 0 };
+        const agg = aggregates.get(id) ?? {
+          msg_count: 0,
+          seq_max: 0,
+          last_msg_updated: 0,
+          part_count: 0,
+          part_max_updated: 0,
+        };
         upsertSession(fresh, {
           id,
           title: session.title || "",
@@ -630,6 +687,8 @@ function rebuildIndex(source, sourceState, sig, startedAt, detail) {
           msg_count: agg.msg_count,
           seq_max: agg.seq_max,
           last_msg_updated: agg.last_msg_updated,
+          part_count: agg.part_count,
+          part_max_updated: agg.part_max_updated,
         });
       }
       fresh.exec("COMMIT");
@@ -660,7 +719,7 @@ function rebuildIndex(source, sourceState, sig, startedAt, detail) {
             const result = writeMessageRow(fresh, row, oldSegmentIds, partRows);
             if (result.path === "part") partPathCount += 1;
             else if (result.path === "inline") inlinePathCount += 1;
-            if (result.gap) gapIds.push(String(row.id));
+            if (result.gap) gapSamples.push(gapInfo(row, result, partRows?.get(String(row.id))));
             written += 1;
           }
           fresh.exec("COMMIT");
@@ -697,7 +756,8 @@ function rebuildIndex(source, sourceState, sig, startedAt, detail) {
     setMeta(fresh, "last_sync_ms", elapsedMs);
     setMeta(fresh, "last_sync_skipped", "0");
     setMeta(fresh, "rebuild_pending", "0");
-    setMeta(fresh, "last_gap_count", String(gapIds.length));
+    setMeta(fresh, "last_gap_count", String(gapSamples.length));
+    setMeta(fresh, "last_gap_samples", JSON.stringify(gapSamples.slice(0, GAP_SAMPLE_LIMIT)));
     setMeta(fresh, "last_error", "");
   } catch (error) {
     try {
@@ -742,8 +802,8 @@ function rebuildIndex(source, sourceState, sig, startedAt, detail) {
     written,
     partPath: partPathCount,
     inlinePath: inlinePathCount,
-    gaps: gapIds.length,
-    gapSamples: gapIds.slice(0, 10),
+    gaps: gapSamples.length,
+    gapSamples,
     gen: prevGen + 1,
     elapsedMs,
   });
@@ -775,7 +835,7 @@ function removeFile(path) {
   }
 }
 
-/** 首次使用或索引过期时自动同步。 */
+/** 首次使用或索引过期时自动同步（只读内存水位，不打开源库）。 */
 function ensureFresh(options = {}) {
   const force = options.force === true;
   if (force) return sync();
@@ -784,10 +844,21 @@ function ensureFresh(options = {}) {
   if (now - lastSyncCheck < 1000) return null;
   lastSyncCheck = now;
 
-  const state = status();
-  if (!state.ready) return sync();
-  if (now - (state.lastSyncAt || 0) > SYNC_INTERVAL_MS) return sync();
-  return null;
+  if (!existsSync(INDEX_PATH)) return sync();
+  try {
+    const db = getIndex();
+    const lastSyncAt = Number(getMeta(db, "last_sync_at")) || 0;
+    const segments = countsCache?.segments ?? indexCounts(db).segments;
+    if (segments === 0 || lastSyncAt === 0) return sync();
+    if (now - lastSyncAt > SYNC_INTERVAL_MS) return sync();
+    return null;
+  } catch {
+    // 索引句柄打不开时退回完整状态检查，让 sync/重建路径给出明确错误。
+    const state = status({ withPartRows: false });
+    if (!state.ready) return sync();
+    if (now - (state.lastSyncAt || 0) > SYNC_INTERVAL_MS) return sync();
+    return null;
+  }
 }
 
 function doSearch(params = {}) {
@@ -1054,9 +1125,12 @@ async function runCli(argv) {
       process.stdout.write(
         `${state.ready ? "就绪" : "未就绪"}  ${state.reason || "索引可用"}\n` +
           `  会话 ${state.indexedSessions}  消息 ${state.indexedMessages}  片段 ${state.indexedSegments}\n` +
-          `  part 行 ${state.partRows}  抽取空洞 ${state.gaps}\n` +
-          (state.gaps > 0 && opts.color
-            ? `  \x1b[33m⚠ ${state.gaps} 条消息无可抽取内容（可能是存储格式变化）\x1b[0m\n`
+          `  part 行 ${state.partRows}  存量空洞 ${state.gapRows}（上次同步新增 ${state.gaps}）\n` +
+          (state.gapRows > 0
+            ? `  ${opts.color ? "\x1b[33m" : ""}⚠ ${state.gapRows} 条消息无可抽取内容（设计内空洞可查；格式变化会标 unknown-part）${opts.color ? "\x1b[0m" : ""}\n`
+            : "") +
+          (state.gapSamples?.some((sample) => sample?.reason === "unknown-part")
+            ? `  ${opts.color ? "\x1b[31m" : ""}⚠ 检测到未知 part 类型（上次同步）——存储格式可能再次变化${opts.color ? "\x1b[0m" : ""}\n`
             : "") +
           `  索引 ${state.dbPath}\n` +
           `  源库 ${state.sourceDb}\n` +
@@ -1078,13 +1152,19 @@ async function runCli(argv) {
       process.stdout.write(`空转跳过（${result.elapsedMs} ms）：源库文件指纹未变\n`);
     } else {
       const mode = result.mode === "rebuild" ? "重建" : "增量";
+      const c = (code, text) => (opts.color ? `\x1b[${code}m${text}\x1b[0m` : text);
       const gapNote = result.gaps > 0
-        ? `\n  \x1b[33m⚠ ${result.gaps} 条消息无可抽取内容（可能是存储格式变化）\x1b[0m`
+        ? `\n  ${c("33", `⚠ ${result.gaps} 条消息无可抽取内容（存量已入索引，可用 status 查看）`)}`
+        : "";
+      const formatAlert = result.gapSamples?.some(
+        (sample) => sample?.reason === "unknown-part",
+      )
+        ? `\n  ${c("31", "⚠ 出现未知 part 类型——存储格式可能再次变化，需检查抽取规则")}`
         : "";
       process.stdout.write(
         `同步完成（${mode}${result.reason ? `：${result.reason}` : ""}，${result.elapsedMs} ms）\n` +
           `  新增 ${result.added}  更新 ${result.updated}  删除消息 ${result.removedMessages}  删除会话 ${result.removedSessions}\n` +
-          `  part 路径: ${result.partPath ?? 0} 条 / 内联路径: ${result.inlinePath ?? 0} 条 / gap: ${result.gaps ?? 0} 条${gapNote}\n` +
+          `  part 路径: ${result.partPath ?? 0} 条 / 内联路径: ${result.inlinePath ?? 0} 条 / gap: ${result.gaps ?? 0} 条${gapNote}${formatAlert}\n` +
           `  现有 会话 ${result.sessions}  消息 ${result.messages}  片段 ${result.segments}  生成 ${result.gen}\n`,
       );
     }

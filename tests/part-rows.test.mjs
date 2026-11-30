@@ -318,7 +318,8 @@ test("content 与 part 都为空 → gap 计数且不报错", () =>
     const result = sync(env);
     assert.equal(result.mode, "rebuild");
     assert.equal(result.gaps, 1, "应计入 gap");
-    assert.deepEqual(result.gapSamples, ["msg_hole"]);
+    assert.deepEqual(result.gapSamples.map((sample) => sample.id), ["msg_hole"]);
+    assert.equal(result.gapSamples[0].reason, "empty-assistant");
     assert.equal(result.partPath, 0);
     assert.equal(result.inlinePath, 0);
 

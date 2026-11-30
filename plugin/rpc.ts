@@ -277,6 +277,24 @@ export const SearchRpc = Rpc.define({
           lastSyncAt: { type: "integer" },
           sourceMtime: { type: "integer" },
           error: { type: "string" },
+          partRows: { type: "integer" },
+          gapRows: { type: "integer" },
+          gaps: { type: "integer" },
+          gapSamples: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                id: { type: "string" },
+                sessionId: { type: "string" },
+                type: { type: "string" },
+                ts: { type: "integer" },
+                reason: { type: "string" },
+              },
+              required: ["id", "sessionId", "type", "ts", "reason"],
+              additionalProperties: false,
+            },
+          },
         },
         required: [
           "ready",
@@ -353,6 +371,20 @@ export interface StatusOutput {
   lastSyncAt: number;
   sourceMtime: number;
   error: string;
+  /** 源库 session_part 行数（旧宿主为 0）。 */
+  partRows?: number;
+  /** 索引里标记为空洞的消息总数（存量）。 */
+  gapRows?: number;
+  /** 上次同步新增的空洞数。 */
+  gaps?: number;
+  /** 上次同步的空洞样本（最多 50 条）。 */
+  gapSamples?: {
+    id: string;
+    sessionId: string;
+    type: string;
+    ts: number;
+    reason: string;
+  }[];
 }
 export interface StreamItem {
   segmentId: number;

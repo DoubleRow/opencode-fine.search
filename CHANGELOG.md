@@ -4,6 +4,35 @@
 新增能力走 MINOR，破坏性变更走 MAJOR。每个正式版本发布时同步更新 `package.json` 与 `plugin/package.json`
 的 `version`，并把「未发布」段落切成带日期的版本标题。条目按 `新增 / 变更 / 修复 / 移除 / 性能 / 文档` 归类。
 
+## 1.2.0 — 2026-11-30
+
+同步模型从「被动补抓」升级为「事件驱动」，并把抽取空洞变成可查、可解释的存量数据。
+检索逻辑、排序与片段格式一律未变。
+
+### 新增
+
+- **事件驱动增量同步（P2）**：插件通过 `ctx.event.subscribe` 订阅
+  `session.execution.succeeded` / `session.idle` / `session.created` / `session.deleted`，
+  去抖 2 s 后调用 worker 的 `sync`。每轮回复结束即入库，首搜不再等补抓；
+  重复调用由 L0 源库指纹门吸收（约 1 ms）。CLI 无事件源，仍按 10 s 间隔查询前补同步。
+- **空洞可观测（schema v5）**：`message` 新增 `gap` 列，`status` 分别报告
+  「存量空洞」与「上次同步新增」，并持久化最近 50 条样本（id / 会话 / 类型 / 原因）。
+  原因三档：`empty-assistant`（无正文无 part，设计内）、`empty-parts`（part 文本全空，
+  模型合法空输出）、`unknown-part`（出现未知 part 类型，**格式变化哨兵**，CLI 红色警告）。
+  v4 索引写打开时原地迁移并重建一次补齐存量标记。
+
+### 修复
+
+- **重建时 segment id 冲突**：增量落库按「变更顺序」分配的旧 id 与重建的会话顺序不一致，
+  新片段自增 id 可能先占用旧 id 再撞 UNIQUE。重建前把 `sqlite_sequence` 预推到旧 id 上界；
+  重建仍沿用旧 id，检索结果逐字节不变。
+- **重建未写 part 水位**：重建现在同时写 `part_count` / `part_max_updated`，避免重建后
+  首轮增量把所有会话误判为变化。
+
+### 性能
+
+- `ensureFresh` 改为读内存水位，不再每次搜索打开源库统计 part 行。
+
 ## 1.1.2 — 2026-11-26
 
 依赖对齐：SDK 2.3.0 → 2.4.2（宿主现运行 2.4.2）。无破坏性变更，
