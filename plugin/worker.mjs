@@ -64,6 +64,8 @@ const REBUILD_THRESHOLD = (() => {
 
 let indexDb = null;
 let lastSyncCheck = 0;
+/** 上次看到的索引文件身份（dev:ino）；变了说明文件被外部替换，需要重开句柄。 */
+let indexIdentityCache = null;
 let memoryCache = { at: 0, map: new Map() };
 /** 本进程见过的源库指纹，用于 L0 免查询快速返回。 */
 let sigCache = { sig: "" };
@@ -272,12 +274,6 @@ function sourceSignature(path = SOURCE_DB) {
   return sig;
 }
 
-/**
- * 把一条源库消息写进索引（含片段），part 行优先、内联兜底。
- *
- * `idMap` 存在时沿用旧片段 id。返回抽取结果（含路径与 gap 标记），
- * 供同步层做可观测统计。
- */
 /** 空洞样本上限：meta 里最多存这么多条，够定位即可。 */
 const GAP_SAMPLE_LIMIT = 50;
 
@@ -306,6 +302,12 @@ function gapInfo(row, result, partRows) {
   };
 }
 
+/**
+ * 把一条源库消息写进索引（含片段），part 行优先、内联兜底。
+ *
+ * `idMap` 存在时沿用旧片段 id。返回抽取结果（含路径与 gap 标记），
+ * 供同步层做可观测统计。
+ */
 function writeMessageRow(db, row, idMap, partRows) {
   const segmentsResult = extractSegmentsDual({
     messageRow: {
@@ -399,15 +401,32 @@ function skippedSync(db, startedAt) {
 }
 
 /**
- * 全量/增量同步。返回本次改动统计。
+ * 全量/增量同步（异步：批间让出事件循环，搜索请求不被长同步阻塞）。
  *
  * 三级闸门：
  *   L0 源库文件指纹不变 → 直接返回（不扫表）；
  *   L1 会话水位（条数/最大 seq/最后写入时间）不变 → 跳过该会话；
  *   L2 只对变化会话逐条比对消息水位（不读 data）；
  *   L3 只对真正变化的 id 读正文、重新切片段。
+ *
+ * 在途互斥：并发调用复用同一个进行中的同步，不重复干活。
  */
+let syncInFlight = null;
+
 export function sync() {
+  if (syncInFlight) return syncInFlight;
+  syncInFlight = runSync().finally(() => {
+    syncInFlight = null;
+  });
+  return syncInFlight;
+}
+
+/** 让出事件循环一轮，让排在后面的搜索/状态请求先跑。 */
+function yieldLoop() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+async function runSync() {
   const startedAt = Date.now();
   const sourceState = sourceInfo();
   const sig = sourceSignature();
@@ -517,7 +536,7 @@ export function sync() {
     const counts = indexCounts(db);
     const totalChanges = changedMessages.length + removedMessageIds.length + removedSessions.length;
     if (pendingRebuild || counts.segments === 0 || totalChanges >= REBUILD_THRESHOLD) {
-      return rebuildIndex(source, sourceState, sig, startedAt, {
+      return await rebuildIndex(source, sourceState, sig, startedAt, {
         reason: pendingRebuild
           ? "schema 迁移后首次同步"
           : counts.segments === 0
@@ -578,6 +597,8 @@ export function sync() {
         throw error;
       }
       log(`同步进度 ${Math.min(offset + BATCH_SIZE, changedMessages.length)}/${changedMessages.length}`);
+      // 批间让出事件循环：排在后面的搜索请求不用等整轮同步跑完。
+      await yieldLoop();
     }
 
     const elapsedMs = Date.now() - startedAt;
@@ -628,7 +649,7 @@ export function sync() {
  *
  * 失败时删掉半成品、保留旧索引并向上抛错。
  */
-function rebuildIndex(source, sourceState, sig, startedAt, detail) {
+async function rebuildIndex(source, sourceState, sig, startedAt, detail) {
   const db = getIndex();
   const prevGen = Number(getMeta(db, "gen")) || 0;
   const tempPath = `${INDEX_PATH}.new`;
@@ -729,6 +750,7 @@ function rebuildIndex(source, sourceState, sig, startedAt, detail) {
         }
         lastSeq = Number(batch[batch.length - 1].seq) || lastSeq + batch.length;
         log(`重建进度 ${written}`);
+        await yieldLoop();
       }
     }
 
@@ -836,13 +858,33 @@ function removeFile(path) {
 }
 
 /** 首次使用或索引过期时自动同步（只读内存水位，不打开源库）。 */
-function ensureFresh(options = {}) {
+async function ensureFresh(options = {}) {
   const force = options.force === true;
   if (force) return sync();
 
   const now = Date.now();
   if (now - lastSyncCheck < 1000) return null;
   lastSyncCheck = now;
+
+  // 索引文件被外部进程整体替换（CLI 重建换代）时，旧句柄指向已换走的 inode，
+  // 其 meta 永远与源库一致 → 本进程会一直空转、一直提供陈旧数据。关掉重开。
+  if (existsSync(INDEX_PATH)) {
+    try {
+      const stat = statSync(INDEX_PATH);
+      const identity = `${stat.dev}:${stat.ino}`;
+      if (indexIdentityCache && indexIdentityCache !== identity) {
+        closeIndex();
+        sigCache = { sig: "" };
+      }
+      indexIdentityCache = identity;
+    } catch {
+      // stat 失败交给后续流程报错。
+    }
+  }
+
+  // 已有同步在途：不等它（可能几十秒），先用现有索引应答；同步结束后
+  // 下一次检查会自然补上增量。
+  if (syncInFlight) return null;
 
   if (!existsSync(INDEX_PATH)) return sync();
   try {
@@ -861,8 +903,8 @@ function ensureFresh(options = {}) {
   }
 }
 
-function doSearch(params = {}) {
-  ensureFresh({ force: params.forceSync === true });
+async function doSearch(params = {}) {
+  await ensureFresh({ force: params.forceSync === true });
   const db = getIndex();
   return searchSegments(db, params.query, {
     limit: params.limit,
@@ -872,8 +914,8 @@ function doSearch(params = {}) {
   });
 }
 
-function doStream(params = {}) {
-  ensureFresh();
+async function doStream(params = {}) {
+  await ensureFresh();
   const db = getIndex();
   const sessionId = String(params.sessionId ?? "").trim();
   if (!sessionId) {
@@ -896,7 +938,8 @@ function doStream(params = {}) {
   return result;
 }
 
-function doRead(params = {}) {
+async function doRead(params = {}) {
+  await ensureFresh();
   const db = getIndex();
   const segmentId = Number(params.segmentId);
   if (!Number.isInteger(segmentId) || segmentId <= 0) {
@@ -939,7 +982,7 @@ function projectStats(db, project, fallbackUpdated) {
 }
 
 async function doSummary(params = {}) {
-  ensureFresh();
+  await ensureFresh();
   const db = getIndex();
   const sessionId = String(params.sessionId ?? "").trim();
   if (!sessionId) {
@@ -988,7 +1031,8 @@ async function doSummary(params = {}) {
         project: chosen.project,
         doing: chosen.doing,
         solved: chosen.solved,
-        updatedAt: Date.now(),
+        // 用会话真实时间兜底，本机时钟回拨不会让摘要停在旧状态。
+        updatedAt: Math.max(Number(session.time_updated) || 0, Date.now()),
       });
     }
   }
@@ -1145,7 +1189,7 @@ async function runCli(argv) {
   }
 
   if (command === "sync") {
-    const result = sync();
+    const result = await sync();
     if (opts.json) {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     } else if (result.skipped) {
@@ -1177,7 +1221,7 @@ async function runCli(argv) {
       process.stderr.write(`search 需要关键词\n\n${USAGE}`);
       return 2;
     }
-    const result = doSearch({
+    const result = await doSearch({
       query,
       limit: opts.limit,
       includeReasoning: opts.includeReasoning,
@@ -1230,7 +1274,7 @@ async function runCli(argv) {
       process.stderr.write(`stream 需要 sessionId\n\n${USAGE}`);
       return 2;
     }
-    const result = doStream({
+    const result = await doStream({
       sessionId,
       limit: opts.limit,
       anchorSegmentId: opts.anchor,
@@ -1257,7 +1301,7 @@ async function runCli(argv) {
       process.stderr.write(`read 需要 segmentId\n\n${USAGE}`);
       return 2;
     }
-    const result = doRead({ segmentId: id });
+    const result = await doRead({ segmentId: id });
     if (!result) {
       process.stderr.write(`没有这条片段: ${id}\n`);
       return 1;
@@ -1295,7 +1339,7 @@ async function handleRequest(request) {
     case "stream":
       return doStream(params);
     case "read": {
-      const result = doRead(params);
+      const result = await doRead(params);
       if (!result) {
         const error = new Error(`没有这条片段: ${params.segmentId}`);
         error.code = "not_found";
@@ -1315,6 +1359,7 @@ async function serve() {
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   process.stderr.write(`oc-search sidecar 就绪，索引 ${INDEX_PATH}\n`);
 
+  let inFlight = 0;
   for await (const line of lines) {
     const text = line.trim();
     if (!text) continue;
@@ -1329,23 +1374,34 @@ async function serve() {
       continue;
     }
 
-    try {
-      const result = await handleRequest(request);
-      process.stdout.write(`${JSON.stringify({ id: request.id ?? null, ok: true, result })}\n`);
-    } catch (error) {
-      process.stdout.write(
-        `${JSON.stringify({
-          id: request.id ?? null,
-          ok: false,
-          error: {
-            code: error?.code || "internal",
-            message: error instanceof Error ? error.message : String(error),
-          },
-        })}\n`,
-      );
-    }
+    inFlight += 1;
+    // 不串行 await：长同步期间批间让出事件循环，搜索/状态请求可以穿插应答。
+    // 响应按 id 匹配，乱序到达无碍；node 单线程保证单次写不交错。
+    void handleRequest(request)
+      .then((result) => {
+        process.stdout.write(`${JSON.stringify({ id: request.id ?? null, ok: true, result })}\n`);
+      })
+      .catch((error) => {
+        process.stdout.write(
+          `${JSON.stringify({
+            id: request.id ?? null,
+            ok: false,
+            error: {
+              code: error?.code || "internal",
+              message: error instanceof Error ? error.message : String(error),
+            },
+          })}\n`,
+        );
+      })
+      .finally(() => {
+        inFlight -= 1;
+      });
   }
 
+  // stdin 关闭后等在途请求收尾，别把还没写出的响应连人带库一起关掉。
+  while (inFlight > 0) {
+    await yieldLoop();
+  }
   closeIndex();
   return 0;
 }

@@ -27,6 +27,8 @@ const WORKER_PATH = fileURLToPath(new URL("./worker.mjs", import.meta.url));
 
 /** 单次 RPC 上限：sidecar 挂起时不能让调用方无限等待。 */
 const CALL_TIMEOUT_MS = 30_000;
+/** sync 可能触发整轮重建（本机实测 21k 段 ~27s），放宽到 5 分钟。 */
+const SYNC_CALL_TIMEOUT_MS = 300_000;
 
 class SidecarError extends Error {
   readonly code: string;
@@ -78,6 +80,8 @@ type Pending = {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   cleanup: () => void;
+  /** 该请求发给哪个子进程：旧进程的 close 不能误杀新进程上的在途请求。 */
+  child: ChildProcessWithoutNullStreams;
 };
 
 /** 一个常驻的 worker.mjs 子进程，行式 JSON-RPC。 */
@@ -88,7 +92,12 @@ class Sidecar {
   #stderrTail = "";
   #nextId = 1;
 
-  call<T>(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+  call<T>(
+    method: string,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+    options?: { timeoutMs?: number },
+  ): Promise<T> {
     if (signal?.aborted) {
       return Promise.reject(new SidecarError("请求已取消", "aborted"));
     }
@@ -101,6 +110,7 @@ class Sidecar {
     }
 
     const id = this.#nextId++;
+    const timeoutMs = Math.max(1, options?.timeoutMs ?? CALL_TIMEOUT_MS);
     return new Promise<T>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -127,6 +137,7 @@ class Sidecar {
           reject(error);
         },
         cleanup,
+        child,
       });
 
       signal?.addEventListener("abort", onAbort, { once: true });
@@ -134,7 +145,7 @@ class Sidecar {
       timer = setTimeout(() => {
         if (!this.#pending.has(id)) return;
         this.#abortHung(method);
-      }, CALL_TIMEOUT_MS);
+      }, timeoutMs);
       timer.unref?.();
 
       try {
@@ -234,9 +245,14 @@ class Sidecar {
   }
 
   #failAll(error: Error, source?: ChildProcessWithoutNullStreams) {
-    const pending = [...this.#pending.values()];
+    const pending = [...this.#pending.entries()];
     this.#pending.clear();
-    for (const entry of pending) entry.reject(error);
+    for (const [id, entry] of pending) {
+      // 旧进程的 close/error 只清理它自己在途的请求，别误杀新进程上的。
+      if (source && entry.child !== source) continue;
+      this.#pending.delete(id);
+      entry.reject(error);
+    }
     // 旧进程的 close 事件不能清掉后来新建的子进程。
     if (!source || this.#child === source) this.#child = null;
   }
@@ -331,6 +347,13 @@ function isNotReady(error: unknown): boolean {
   return error instanceof SidecarError && error.code === "not_ready";
 }
 
+/** 用户取消（signal abort）与 sidecar 关闭都不该被伪装成索引故障。 */
+function isAbortedLike(error: unknown): boolean {
+  return (
+    error instanceof SidecarError && (error.code === "aborted" || error.code === "closed")
+  );
+}
+
 const SYNC_DEBOUNCE_MS = 2000;
 
 /** 一轮回复结束、空闲或会话增删后触发增量同步的事件集合。 */
@@ -347,17 +370,26 @@ export default Plugin.define({
     const sidecar = new Sidecar();
 
     // 事件驱动增量同步：被动「搜索时补抓」换成「空闲摊平」。
-    // 去抖合并一轮问答的多个事件；重复调用由 worker 的 L0 源库指纹门吸收（约 1 ms）。
+    // 去抖合并一轮问答的多个事件；在途去重防止慢同步期间重复派发；
+    // 重复调用由 worker 的 L0 源库指纹门吸收（约 1 ms）。
     const syncAbort = new AbortController();
     let syncTimer: ReturnType<typeof setTimeout> | undefined;
+    let syncInFlight = false;
     const requestSync = () => {
       if (syncTimer) clearTimeout(syncTimer);
       syncTimer = setTimeout(() => {
         syncTimer = undefined;
-        void sidecar.call<unknown>("sync", {}).catch((error: unknown) => {
-          // 同步失败不影响检索：保留旧索引，下次事件或搜索时会再试。
-          console.error(`[opencode-fine.search] 事件同步失败: ${messageOf(error)}`);
-        });
+        if (syncInFlight) return;
+        syncInFlight = true;
+        void sidecar
+          .call<unknown>("sync", {}, syncAbort.signal, { timeoutMs: SYNC_CALL_TIMEOUT_MS })
+          .catch((error: unknown) => {
+            // 同步失败不影响检索：保留旧索引，下次事件或搜索时会再试。
+            console.error(`[opencode-fine.search] 事件同步失败: ${messageOf(error)}`);
+          })
+          .finally(() => {
+            syncInFlight = false;
+          });
       }, SYNC_DEBOUNCE_MS);
       syncTimer.unref?.();
     };
@@ -383,6 +415,9 @@ export default Plugin.define({
         try {
           return await sidecar.call<SearchOutput>("search", params, context.signal);
         } catch (error) {
+          if (isAbortedLike(error)) {
+            return context.error("index_error", `请求未完成：${messageOf(error)}`, { message: messageOf(error) });
+          }
           if (isNotReady(error)) {
             const reason = messageOf(error);
             return context.error("not_ready", reason, { reason });
@@ -402,6 +437,9 @@ export default Plugin.define({
         try {
           return await sidecar.call<ReadOutput>("read", { segmentId }, context.signal);
         } catch (error) {
+          if (isAbortedLike(error)) {
+            return context.error("index_error", `请求未完成：${messageOf(error)}`, { message: messageOf(error) });
+          }
           if (error instanceof SidecarError && error.code === "not_found") {
             return context.error("not_found", error.message, { segmentId });
           }
@@ -435,6 +473,9 @@ export default Plugin.define({
             context.signal,
           );
         } catch (error) {
+          if (isAbortedLike(error)) {
+            return context.error("index_error", `请求未完成：${messageOf(error)}`, { message: messageOf(error) });
+          }
           if (error instanceof SidecarError && error.code === "not_found") {
             return context.error("not_found", error.message, { sessionId });
           }
@@ -457,6 +498,9 @@ export default Plugin.define({
         try {
           return await sidecar.call<SummaryOutput>("summary", { sessionId }, context.signal);
         } catch (error) {
+          if (isAbortedLike(error)) {
+            return context.error("index_error", `请求未完成：${messageOf(error)}`, { message: messageOf(error) });
+          }
           if (error instanceof SidecarError && error.code === "not_found") {
             return context.error("not_found", error.message, { sessionId });
           }
