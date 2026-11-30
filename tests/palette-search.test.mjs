@@ -10,8 +10,11 @@ function fakeClient(sessions, hits) {
         const query = typeof input.search === "string" ? input.search : "";
         return { data: query ? sessions.filter((s) => s.title.includes(query)) : sessions };
       },
+      // 真实 client 的 get 与 list 一样返回 { data } 信封——锁住这个契约，
+      // 防止 palette-search 侧再出现「list 解包、get 不解包」的不一致。
       async get({ sessionID }) {
-        return sessions.find((s) => s.id === sessionID);
+        const found = sessions.find((s) => s.id === sessionID);
+        return found ? { data: found } : undefined;
       },
     },
     rpc() {

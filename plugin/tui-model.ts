@@ -244,10 +244,6 @@ export function buildRows(
 }
 
 /**
- * 在命中行之间步进 delta 条（delta>1 用于 PgUp/PgDn）。
- * 当前不在命中行时：正向进第一条，逆向进最后一条；无命中返回 -1。
- */
-/**
  * 命中间导航：跳过分组头，到首/尾停住（不环回）。
  * index 不在命中行上时：向前取第一条，向后取最后一条。
  */
@@ -419,9 +415,12 @@ export function clipLines(value: string, width: number, max: number): string[] {
   return [...lines.slice(0, limit), "…"];
 }
 
+/** 回放单条全文展开时的硬上限（显示行数）：数 MB 的工具输出不再一次性生成几十万行对象。 */
+export const REPLAY_EXPAND_MAX_LINES = 20_000;
+
 /**
  * 预览视图：与 GUI 相同口径——只显示前 limit 个源行（不锚定命中位置），
- * 每行按宽度硬包；有隐藏行时追加一行提示。
+ * 每行按宽度硬包；有隐藏行时追加一行提示。提示口径按「源行」注明。
  */
 export function previewView(
   text: string,
@@ -432,7 +431,7 @@ export function previewView(
   const lines: string[] = [];
   for (const line of collapsed.visible) lines.push(...wrapLine(line, width));
   const hidden = collapsed.hidden;
-  if (hidden > 0) lines.push(`… 另有 ${hidden} 行（Tab 切到只读回放）`);
+  if (hidden > 0) lines.push(`… 另有 ${hidden} 源行（Tab 切到只读回放）`);
   return { lines, hidden };
 }
 
@@ -487,14 +486,29 @@ export function replayLines(items: readonly StreamItem[], opts: ReplayOptions): 
 
     const useFull = isHit && opts.anchorExpanded && typeof opts.anchorFullText === "string";
     const shown = useFull ? String(opts.anchorFullText) : previewText(item.text, DISPLAY_CHARS).text;
+    let emitted = 0;
+    let truncatedLines = false;
     for (const source of shown.split("\n")) {
       for (const chunk of wrapLine(source, width)) {
+        if (emitted >= REPLAY_EXPAND_MAX_LINES) {
+          truncatedLines = true;
+          break;
+        }
         lines.push({ segmentId: item.segmentId, hit: isHit, tone: "body", text: chunk });
+        emitted += 1;
       }
+      if (truncatedLines) break;
     }
 
     const remaining = Math.max(0, (Number(item.length) || 0) - shown.length);
-    if (remaining > 0) {
+    if (truncatedLines) {
+      lines.push({
+        segmentId: item.segmentId,
+        hit: isHit,
+        tone: "note",
+        text: `… 展开已达 ${REPLAY_EXPAND_MAX_LINES} 行上限（打开会话看全文）`,
+      });
+    } else if (remaining > 0) {
       lines.push({
         segmentId: item.segmentId,
         hit: isHit,

@@ -80,10 +80,12 @@ export function installContentSearch(
       if (!result.items.length) return originalList(input, requestOptions);
       options.onHits?.(query, result.items);
 
+      // list/get 与 search 共用同一个超时信号，别让这两步无限悬挂。
+      const scopedOptions = { ...requestOptions, signal };
       const requested = Math.max(Number(input?.limit) || limit, limit);
       const pool = await originalList(
         { ...input, search: undefined, limit: Math.max(requested, 200) },
-        requestOptions,
+        scopedOptions,
       );
       const list = Array.isArray(pool?.data) ? pool.data : [];
       const byId = new Map<string, any>(list.map((item: any) => [item.id, item]));
@@ -93,9 +95,14 @@ export function installContentSearch(
       await Promise.all(
         missing.map(async (id) => {
           try {
-            byId.set(id, await originalGet({ sessionID: id }, requestOptions));
-          } catch {
-            // 单个会话取不到时跳过，不影响其它命中。
+            // get 与 list 一样返回 { data } 信封；解不开时按裸对象兜底（老版本 client）。
+            const res = await originalGet({ sessionID: id }, scopedOptions);
+            byId.set(id, res?.data ?? res);
+          } catch (error) {
+            // 单个会话取不到时跳过，不影响其它命中；但原因要留痕。
+            console.warn(
+              `[opencode-fine.search] 会话 ${id} 信息获取失败: ${error instanceof Error ? error.message : String(error)}`,
+            );
           }
         }),
       );
@@ -119,8 +126,16 @@ export function installContentSearch(
 
       if (!hits.length) return originalList(input, requestOptions);
       return { ...pool, data: hits };
-    } catch {
+    } catch (error) {
       // 索引未就绪、sidecar 超时或请求取消：保持官方标题搜索可用。
+      // 取消是正常路径，静默；其余失败要留痕，避免编程错误被无声吞掉。
+      const aborted =
+        (typeof DOMException !== "undefined" && error instanceof DOMException && error.name === "AbortError") ||
+        (error instanceof Error && error.name === "AbortError") ||
+        (error instanceof Error && error.message.includes("AbortError"));
+      if (!aborted) {
+        console.warn(`[opencode-fine.search] 正文搜索回退标题搜索: ${error instanceof Error ? error.message : String(error)}`);
+      }
       return originalList(input, requestOptions);
     }
   };
@@ -133,9 +148,11 @@ export function installContentSearch(
   }
 
   return () => {
+    // 无条件清 mark：若 list 已被第三方再包一层（session.list !== wrapper），
+    // 留着 mark 会让下次安装因「已打补丁」的检查永久失效。
     if (session.list === wrapper) {
       session.list = originalList;
-      delete marked[PATCH_MARK];
     }
+    delete marked[PATCH_MARK];
   };
 }

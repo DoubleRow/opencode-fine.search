@@ -23,11 +23,26 @@
 
 ### 修复
 
+- **回放顺序错乱**：会话流水此前按片段 id 排序当时间序，增量重抽会换片段 id 导致
+  乱序（现役索引实测 333/20,987 片段错位）。后端改为按 `(time_created, seq, id)` 排序，
+  前端分页合并（GUI/TUI 共用的 `mergeItems`）改为 `(ts, id)`；锚点定位同口径。
+- **1–2 字查询召回损失**：LIKE 候选此前按时间倒序截断，老会话被系统性挤出
+  （实测「会话」1668 命中只剩 200）。改为 id 升序候选，老片段不再丢失。
 - **重建时 segment id 冲突**：增量落库按「变更顺序」分配的旧 id 与重建的会话顺序不一致，
   新片段自增 id 可能先占用旧 id 再撞 UNIQUE。重建前把 `sqlite_sequence` 预推到旧 id 上界；
   重建仍沿用旧 id，检索结果逐字节不变。
 - **重建未写 part 水位**：重建现在同时写 `part_count` / `part_max_updated`，避免重建后
   首轮增量把所有会话误判为变化。
+- **Sidecar 健壮性**：单请求超时分级（sync 5 分钟，其余 30s），大积压重建不再被反复
+  SIGKILL；`failAll` 按子进程分代，旧进程退出不再误杀新进程上的在途请求；serve 改为
+  按 id 乱序并发应答，同步批间让出事件循环（实测 19.8s 重建期间搜索 893ms 应答）；
+  外部 CLI 重建换代后，常驻 sidecar 通过索引文件 inode 变化自动重开句柄；
+  用户取消（signal abort）不再被伪装成索引故障。
+- **palette 正文补丁**：`session.get` 与 `list` 同样解 `{ data }` 信封（否则标题缺真实
+  会话名）；list/get 共用搜索超时信号；restore 无条件清补丁标记；裸 `catch` 失败留痕。
+- **杂项**：rpc status schema 补齐 `gen`/`lastSyncMs`/`lastSyncSkipped`/`sourceSig`；
+  自动摘要时间戳用 `max(会话时间, 当前时间)`，时钟回拨不再卡住摘要刷新；
+  TUI 展开全文的 wrap 加 2 万行预算；`doRead` 补索引新鲜度检查。
 
 ### 性能
 

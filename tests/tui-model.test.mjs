@@ -218,7 +218,7 @@ test("previewView 固定行数并提示隐藏", () => {
   const view = previewView(text, 40, PREVIEW_LINES);
   assert.equal(view.hidden, 30 - PREVIEW_LINES);
   const last = view.lines[view.lines.length - 1];
-  assert.ok(last.includes(`另有 ${30 - PREVIEW_LINES} 行`));
+  assert.ok(last.includes(`另有 ${30 - PREVIEW_LINES} 源行`));
   assert.ok(view.lines[0].startsWith("第0行"));
 });
 

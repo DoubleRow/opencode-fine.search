@@ -277,6 +277,10 @@ export const SearchRpc = Rpc.define({
           lastSyncAt: { type: "integer" },
           sourceMtime: { type: "integer" },
           error: { type: "string" },
+          gen: { type: "integer" },
+          lastSyncMs: { type: "integer" },
+          lastSyncSkipped: { type: "boolean" },
+          sourceSig: { type: "string" },
           partRows: { type: "integer" },
           gapRows: { type: "integer" },
           gaps: { type: "integer" },
@@ -371,6 +375,14 @@ export interface StatusOutput {
   lastSyncAt: number;
   sourceMtime: number;
   error: string;
+  /** 同步代数（每次重建/换代 +1）。 */
+  gen?: number;
+  /** 上次同步耗时（ms）。 */
+  lastSyncMs?: number;
+  /** 上次同步是否 L0 空转跳过。 */
+  lastSyncSkipped?: boolean;
+  /** 上次同步用的源库指纹。 */
+  sourceSig?: string;
   /** 源库 session_part 行数（旧宿主为 0）。 */
   partRows?: number;
   /** 索引里标记为空洞的消息总数（存量）。 */
