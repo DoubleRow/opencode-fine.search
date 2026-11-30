@@ -146,3 +146,44 @@ test("空会话返回空页而不是报错", () =>
     assert.deepEqual(page.items, []);
     assert.equal(page.hasMore, false);
   }));
+
+test("重抽消息拿到新片段 id 后，回放顺序仍按时间而非 id", () =>
+  withIndex((db) => {
+    seed(db);
+    // 重抽 msg_5：删除重插，片段拿到比全表都大的新 id（增量同步的真实行为）。
+    const before = sessionStream(db, "ses_stream", { limit: 80 });
+    const anchor = before.items.find((item) => item.text.includes("第 5 条回复正文"));
+    replaceIndexMessage(
+      db,
+      {
+        id: "msg_5",
+        sessionId: "ses_stream",
+        type: "assistant",
+        timeCreated: 1_700_000_000_000 + 5,
+        timeUpdated: 1_700_000_000_000 + 5,
+        dataLength: 10,
+      },
+      [
+        { kind: "assistant", text: "第 5 条回复正文" },
+        { kind: "reasoning", text: "第 5 条思考" },
+        { kind: "tool", text: "第 5 条工具输出" },
+      ],
+    );
+
+    const page = sessionStream(db, "ses_stream", { limit: 80 });
+    const kinds = page.items.map((item) => `${item.messageId}:${item.kind}`);
+    const at = kinds.indexOf("msg_5:assistant");
+    assert.ok(at > 0, "msg_5 应存在");
+    assert.match(kinds[at - 1], /^msg_4:/, "时间序上前一条是 msg_4");
+    assert.match(kinds[at + 1], /^msg_5:reasoning/);
+    assert.match(kinds[kinds.indexOf("msg_6:assistant") - 1], /^msg_5:tool/, "msg_6 仍在 msg_5 之后");
+
+    // 锚点下标也按时间序计算：用重抽后的新 id 锚定，位置仍是第 16 条（下标 15）。
+    const newId = page.items.find((item) => item.messageId === "msg_5").segmentId;
+    assert.notEqual(newId, anchor.segmentId, "重抽确实换了片段 id");
+    const anchored = sessionStream(db, "ses_stream", {
+      limit: 10,
+      anchorSegmentId: newId,
+    });
+    assert.equal(anchored.anchorIndex, 15);
+  }));

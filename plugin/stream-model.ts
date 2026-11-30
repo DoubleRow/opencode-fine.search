@@ -25,7 +25,7 @@ export function groupByMessage(items: readonly StreamItem[]): StreamBlock[] {
   return blocks;
 }
 
-/** 合并两页：按 segmentId 去重并升序，翻页重叠时不会重复。 */
+/** 合并两页：按 segmentId 去重，按 (ts, segmentId) 升序排——重抽会换片段 id，id 序不再等于时间序。 */
 export function mergeItems(
   previous: readonly StreamItem[],
   incoming: readonly StreamItem[],
@@ -33,7 +33,9 @@ export function mergeItems(
   const byId = new Map<number, StreamItem>();
   for (const item of previous) byId.set(item.segmentId, item);
   for (const item of incoming) byId.set(item.segmentId, item);
-  return [...byId.values()].sort((a, b) => a.segmentId - b.segmentId);
+  return [...byId.values()].sort(
+    (a, b) => a.ts - b.ts || a.segmentId - b.segmentId,
+  );
 }
 
 /** 消息块的主角色：用户 > 助手 > 第一条。 */

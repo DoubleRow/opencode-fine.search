@@ -137,3 +137,55 @@ test("索引状态在同步前明确报告未就绪", () =>
     assert.equal(after.indexedSessions, 2);
     assert.equal(after.indexedMessages, 2);
   }));
+
+test("1–2 字 LIKE 查询不被时间倒序截断，老片段仍可命中", () =>
+  withIndex((db) => {
+    upsertSession(db, {
+      id: "ses_old",
+      title: "老会话",
+      directory: "/w/old",
+      time_created: 1_000_000_000_000,
+      time_updated: 1_000_000_000_000,
+    });
+    upsertSession(db, {
+      id: "ses_new",
+      title: "新会话",
+      directory: "/w/new",
+      time_created: 1_700_000_000_000,
+      time_updated: 1_700_000_000_000,
+    });
+    // 老片段含「向量」；再灌 300 条更新的片段把老片段的 ts 挤到最前。
+    replaceIndexMessage(
+      db,
+      {
+        id: "msg_old",
+        sessionId: "ses_old",
+        type: "assistant",
+        timeCreated: 1_000_000_000_000,
+        timeUpdated: 1_000_000_000_000,
+        dataLength: 10,
+      },
+      [{ kind: "assistant", text: "向量检索的老讨论" }],
+    );
+    for (let i = 0; i < 300; i += 1) {
+      replaceIndexMessage(
+        db,
+        {
+          id: `msg_fresh_${i}`,
+          sessionId: "ses_new",
+          type: "assistant",
+          timeCreated: 1_700_000_000_000 + i,
+          timeUpdated: 1_700_000_000_000 + i,
+          dataLength: 10,
+        },
+        [{ kind: "assistant", text: `日常记录 ${i} 号` }],
+      );
+    }
+
+    const result = searchSegments(db, "向量", { limit: 100 });
+    assert.equal(result.mode, "like");
+    assert.ok(
+      result.items.some((item) => item.sessionId === "ses_old"),
+      "老片段必须能被 2 字查询命中（修复前被 ts 倒序截断挤掉）",
+    );
+  }));

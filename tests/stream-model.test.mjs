@@ -48,6 +48,19 @@ test("分页合并去重并按 id 升序", () => {
   );
 });
 
+test("重抽片段拿到大 id 后，合并仍按时间序（ts 优先于 id）", () => {
+  // item() 的 ts 固定等于 segmentId；这里手工构造 ts 与 id 脱钩的场景。
+  const mk = (segmentId, ts) => ({ ...item(segmentId, "m1", "assistant"), ts });
+  const merged = mergeItems(
+    [mk(900, 100)], // 老时间、新 id（重抽产物）
+    [mk(5, 200), mk(6, 300)], // 新时间、旧 id
+  );
+  assert.deepEqual(
+    merged.map((entry) => entry.segmentId),
+    [900, 5, 6],
+  );
+});
+
 test("消息主角色：用户 > 助手 > 第一条", () => {
   assert.equal(
     blockKind({ messageId: "m", items: [item(1, "m", "tool"), item(2, "m", "user")] }),
