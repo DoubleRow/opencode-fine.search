@@ -4,6 +4,24 @@
 新增能力走 MINOR，破坏性变更走 MAJOR。每个正式版本发布时同步更新 `package.json` 与 `plugin/package.json`
 的 `version`，并把「未发布」段落切成带日期的版本标题。条目按 `新增 / 变更 / 修复 / 移除 / 性能 / 文档` 归类。
 
+## 1.2.1 — 2026-12-06
+
+版本维护，无功能变更：仅依赖版本对齐与文档修正。检索逻辑、排序、片段格式一律未变。
+
+### 变更
+
+- `@opencode/{client,plugin,theme}` 2.4.2 → **2.4.5**（对齐本机宿主 `opencode v2.4.5`；
+  plugin@2.4.5 的 peer 精确要求 theme 2.4.5）。用到的 `Plugin.define`、`ctx.rpc.register`、
+  gui 类型与 `tui/context` 的 `Context`/`Route` 均未破坏。
+- `@opentui/{core,solid}` 0.9.9 → **0.9.13**（plugin@2.4.5 devDependencies 的官方配对）。
+- `effect` 维持 **4.1.0**：plugin 依赖与 client peer 都精确锁定 4.1.0，不跟随 npm 上的 4.2.0。
+
+### 文档
+
+- 修正 README 安装写法：本项目未发布到 npm（`npm view` 404），删去错误的
+  `opencode-fine.search@^1.1.2` 区间写法与 #64764 自动更新说明（该机制只对 npm/Git 来源
+  生效），改为本地路径加载 + `git pull` 更新说明。
+
 ## 1.2.0 — 2026-11-30
 
 同步模型从「被动补抓」升级为「事件驱动」，并把抽取空洞变成可查、可解释的存量数据。
