@@ -4,7 +4,23 @@
 新增能力走 MINOR，破坏性变更走 MAJOR。每个正式版本发布时同步更新 `package.json` 与 `plugin/package.json`
 的 `version`，并把「未发布」段落切成带日期的版本标题。条目按 `新增 / 变更 / 修复 / 移除 / 性能 / 文档` 归类。
 
-## 1.2.1 — 2026-12-06
+## 1.2.2 — 2026-12-08
+
+版本维护，无功能变更：仅 SDK 版本对齐与文档补注。检索逻辑、排序、片段格式一律未变。
+
+### 变更
+
+- `@opencode/{plugin,client,theme}` 2.4.5 → **2.4.6**（对齐本机宿主 `opencode v2.4.6`；
+  plugin@2.4.6 的 peer 精确要求 theme 2.4.6）。用到的 `Plugin.define`、`ctx.rpc.register`、
+  `@opencode/plugin/gui`、`tui/context` 均未破坏。
+- `@opentui/{core,solid}` 维持 **0.9.13**：plugin@2.4.6 的 devDependencies 仍是 0.9.13，
+  无需变动。
+- `effect` 维持 **4.1.0**：plugin 依赖与 client peer 都精确锁定 4.1.0，不跟随 npm 上的 4.2.1。
+
+### 文档
+
+- `docs/plan-index-v3.md` 新增「P2 事件层约束（2.4.6 定稿）」：事件订阅显式传 `types`、
+  `session.idle` 的 `background` 反向判断、30 秒硬上限兜底。
 
 版本维护，无功能变更：仅依赖版本对齐与文档修正。检索逻辑、排序、片段格式一律未变。
 

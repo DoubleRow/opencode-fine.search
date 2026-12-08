@@ -144,3 +144,12 @@ ALTER TABLE message ADD COLUMN seq              INTEGER NOT NULL DEFAULT 0;
 - 向量 / chunk / 语义 lane；
 - 事件订阅（`ctx.event.subscribe`，P2）；
 - `bin/oc-search` 直读源库那条腿。
+
+## 9. P2 事件层约束（2.4.6 定稿）
+
+1. `ctx.event.subscribe` 必须显式传 `types`（如 `session.idle` / `session.compaction.ended` /
+   `session.deleted`）；2.4.6 起服务端在上游按类型过滤，未知类型会被忽略并在服务端日志告警。
+2. `session.idle` 的 `background` 有 5 种 kind（`codemode` / `shell` / `subagent` / `image` /
+   `video`）。判断「能否开始同步」要反向判断：`background` 非空即等待；遇到未知 kind 保守等待，
+   不要枚举白名单。
+3. 需要 30 秒硬上限兜底：卡死的后台任务不能把索引更新无限期拖住。
