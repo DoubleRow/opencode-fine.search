@@ -4,6 +4,25 @@
 新增能力走 MINOR，破坏性变更走 MAJOR。每个正式版本发布时同步更新 `package.json` 与 `plugin/package.json`
 的 `version`，并把「未发布」段落切成带日期的版本标题。条目按 `新增 / 变更 / 修复 / 移除 / 性能 / 文档` 归类。
 
+## 1.2.3 — 2026-12-10
+
+版本维护，无功能变更：仅 SDK 版本对齐。检索逻辑、排序、片段格式一律未变。
+
+### 变更
+
+- `@opencode/{plugin,client,theme}` 2.4.6 → **2.5.1**（对齐本机宿主 `opencode v2.5.1`；
+  plugin@2.5.1 的 peer 精确要求 theme 2.5.1）。实查 plugin dist 2.4.6 → 2.5.1 无任何运行时变化，
+  类型面只有 `gui/icon-name.d.ts` 的图标目录增量（新增 `bolt` / `star` / `star-filled`）。
+- `@opentui/{core,solid}` 维持 **0.9.13**（plugin@2.5.1 的 devDependencies 仍为 0.9.13）。
+- `effect` 维持 **4.1.0**（plugin 依赖与 client peer 精确锁定，npm 上的 4.2.1 不跟）。
+
+### 文档
+
+- 记录宿主 2.5.x 的行为要点：`plugin.use` 策略改为按 npm 实际安装源校验
+  （Git/URL 来源需显式放行）；本项目的插件以本地路径加载，不受影响。
+- 记录 revert 语义调整（2.5.1 #68219：回退按被回退消息的位置截断）——索引删除逻辑已覆盖，
+  P2 事件层测试需补一条 revert 用例。
+
 ## 1.2.2 — 2026-12-08
 
 版本维护，无功能变更：仅 SDK 版本对齐与文档补注。检索逻辑、排序、片段格式一律未变。

@@ -1,6 +1,6 @@
 {
   "name": "opencode-fine.search",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "description": "OpenCode 会话全文检索插件：旁路 FTS5 索引 + Desktop GUI / TUI 入口",
   "type": "module",
   "license": "MIT",
@@ -15,7 +15,7 @@
     "build:gui": "vite build --config vite.config.ts"
   },
   "peerDependencies": {
-    "@opencode/plugin": "2.4.6",
+    "@opencode/plugin": "2.5.1",
     "@opentui/core": ">=0.9.13",
     "@opentui/solid": ">=0.9.13",
     "solid-js": ">=1.9.0"
